@@ -122,7 +122,7 @@ describe 'saml2', ->
         assert(
           has_attribute consumer_service, 'Location', 'https://sp.example.com/assert',
           "Expected to find an AssertionConsumerService with location
-            'htps://sp.example.com/assert'")
+            'https://sp.example.com/assert'")
 
         logout_service = entity_descriptor.getElementsByTagNameNS(
           'urn:oasis:names:tc:SAML:2.0:metadata', 'SingleLogoutService')[0]
@@ -134,7 +134,7 @@ describe 'saml2', ->
 
         assert(
           has_attribute logout_service, 'Location', 'https://sp.example.com/assert',
-          "Expected to find a SingleLogoutService with location 'htps://sp.example.com/assert'")
+          "Expected to find a SingleLogoutService with location 'https://sp.example.com/assert'")
 
       it 'contains only one SPSSODescriptor', ->
         sp_sso_descriptor = entity_descriptor.getElementsByTagNameNS(
@@ -173,7 +173,7 @@ describe 'saml2', ->
         verifier.update 'SAMLResponse=TESTMESSAGE&RelayState=TESTSTATE&SigAlg=http%3A%2F%2Fwww.w3.org%2F2001%2F04%2Fxmldsig-more%23rsa-sha256'
 
         assert       verifier.verify(get_test_file("test.crt"), signed.Signature, 'base64'), "Signature is not valid"
-        assert       signed.SigAlg, 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'
+        assert.equal signed.SigAlg, 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'
         assert.equal signed.RelayState, 'TESTSTATE'
         assert.equal signed.SAMLResponse, 'TESTMESSAGE'
 
@@ -230,6 +230,9 @@ describe 'saml2', ->
 
         assert.deepEqual saml2.pretty_assertion_attributes(test_attributes), expected
 
+      it 'ignores attribute names that are Object prototype keys', ->
+        assert.deepEqual saml2.pretty_assertion_attributes({ constructor: [ "x" ], toString: [ "y" ] }), {}
+
     describe 'decrypt_assertion', =>
       KEY_1 = get_test_file("test.pem")
       KEY_2 = get_test_file("test2.pem")
@@ -243,6 +246,7 @@ describe 'saml2', ->
       it 'errors if an incorrect key is used', (done) =>
         saml2.decrypt_assertion @good_response_dom, [KEY_2], (err, result) ->
           assert (err instanceof Error), "Did not get expected error."
+          assert (/Failed to decrypt assertion/.test(err.message)), "Unexpected error message:" + err.message
           done()
 
     describe 'parse_response_header', =>
@@ -284,10 +288,10 @@ describe 'saml2', ->
 
         assert.equal info.index, '_3'
 
-      it 'returns null for no session_index', ->
+      it 'leaves index undefined for no session_index', ->
         info = saml2.get_session_info dom_from_test_file('good_assertion_no_session_index.xml'), false
 
-        assert.equal info.index, null
+        assert.strictEqual info.index, undefined
 
       it 'gets the correct session not on or after', ->
         info = saml2.get_session_info dom_from_test_file('good_assertion.xml')
@@ -526,6 +530,7 @@ describe 'saml2', ->
 
       sp.post_assert idp, request_options, (err, response) ->
         assert (err instanceof Error), "Did not get expected error."
+        assert (/Signed data did not contain a SAML Assertion/.test(err.message)), "Unexpected error message:" + err.message
         done()
 
     it "rejects a signed response if the idp certificate is invalid", (done) ->
@@ -611,7 +616,7 @@ describe 'saml2', ->
         allow_unencrypted_assertion : true
         ignore_timing               : true
         request_body                :
-          SAMLResponse : new Buffer(get_test_file("no_subject.xml")).toString('base64')
+          SAMLResponse : Buffer.from(get_test_file("no_subject.xml")).toString('base64')
 
       sp  = new saml2.ServiceProvider sp_options
       idp = new saml2.IdentityProvider idp_options
@@ -773,7 +778,44 @@ describe 'saml2', ->
         assert (/SAML Response is not yet valid/.test(err.message)), "Unexpected error message:" + err.message
         done()
 
-    it 'throws if options.notbefore_skew is not a number', (done) ->
+    describe 'malformed input returns an error instead of throwing', ->
+      bad_input_sp  = -> new saml2.ServiceProvider { entity_id: 'https://sp.example.com/metadata.xml', private_key: get_test_file('test.pem') }
+      bad_input_idp = -> new saml2.IdentityProvider { certificates: [ get_test_file('test.crt') ], allow_unencrypted_assertion: true }
+      expect_error  = (saml_response, done) ->
+        bad_input_sp().post_assert bad_input_idp(), { request_body: { SAMLResponse: saml_response } }, (err) ->
+          assert (err instanceof Error), "Did not get expected error."
+          done()
+
+      it 'a duplicate attribute', (done) ->
+        expect_error Buffer.from('<a x="1" x="2"/>').toString('base64'), done
+
+      it 'an empty document', (done) ->
+        expect_error '!!!!', done
+
+      it 'a non-string SAMLResponse', (done) ->
+        expect_error { a: 1 }, done
+
+      it 'a bare Signature on a successful Response', (done) ->
+        xml = '<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" Version="2.0">' +
+              '<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>' +
+              '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"/>' +
+              '<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/></samlp:Response>'
+        expect_error Buffer.from(xml).toString('base64'), done
+
+    it 'rejects an unparseable NotOnOrAfter condition', (done) ->
+      sp  = new saml2.ServiceProvider { entity_id: 'https://sp.example.com/metadata.xml', private_key: get_test_file('test.pem') }
+      idp = new saml2.IdentityProvider { certificates: [ get_test_file('test.crt') ], allow_unencrypted_assertion: true }
+      xml = '<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" Version="2.0">' +
+            '<samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>' +
+            '<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">' +
+            '<saml:Conditions NotOnOrAfter="not-a-date"/></saml:Assertion></samlp:Response>'
+
+      sp.post_assert idp, { ignore_signature: true, request_body: { SAMLResponse: Buffer.from(xml).toString('base64') } }, (err) ->
+        assert (err instanceof Error), "Did not get expected error."
+        assert (/invalid Conditions date/.test(err.message)), "Unexpected error message: " + err.message
+        done()
+
+    it 'errors if options.notbefore_skew is not a number', (done) ->
       sp_options      = { notbefore_skew: 'carrot_cake' }
       request_options = { request_body: { SAMLResponse: '…' } }
       sp              = new saml2.ServiceProvider sp_options
@@ -1735,6 +1777,16 @@ describe 'saml2', ->
         assert parsed_url?.query?.Signature?, 'LogoutResponse is not signed'
         done()
 
+    it 'keeps SAMLResponse and existing query params in the logout response url', (done) ->
+      sp = new saml2.ServiceProvider { entity_id: 'https://sp.example.com/metadata.xml', private_key: get_test_file('test.pem') }
+
+      sp.create_logout_response_url 'https://idp.example.com/logout?tenant=1', { in_response_to: '_1' }, (err, logout_url) ->
+        assert not err?, "Error creating response logout URL: #{err}"
+        query = url.parse(logout_url, true).query
+        assert query.SAMLResponse?, 'Could not find SAMLResponse in url query parameters'
+        assert.equal query.tenant, '1'
+        done()
+
     it 'can create logout response url using a string sso_logout_url', (done) ->
       sp_options =
         entity_id       : 'https://sp.example.com/metadata.xml'
@@ -1796,6 +1848,3 @@ describe 'saml2', ->
       method  = dom.getElementsByTagName('SignatureMethod')[0]
 
       assert.equal method.attributes[0].value, 'http://www.w3.org/2001/04/xmldsig-more#rsa-sha256'
-
-    it 'can create metadata', (done) ->
-      done()
