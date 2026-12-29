@@ -15,10 +15,10 @@ executors:
     <<: *defaults
     docker:
       - image: cimg/base:stable
-  node-v12:
+  node-v22:
     <<: *defaults
     docker:
-      - image: cimg/node:12.22
+      - image: cimg/node:22.12
 
 commands:
   clone-ci-scripts:
@@ -30,7 +30,7 @@ commands:
 
 jobs:
   build:
-    executor: node-v12
+    executor: node-v22
     steps:
       - checkout
       - run: npm install
@@ -53,7 +53,7 @@ jobs:
       - run: npm run test
 
   publish:
-    executor: node-v12
+    executor: node-v22
     steps:
       - attach_workspace:
           at: ~/Clever
@@ -68,7 +68,7 @@ workflows:
       - test:
           matrix:
             parameters:
-              node-version: ["10", "12", "14", "16", "18", "latest"]
+              node-version: ["20", "22", "latest"]
       - publish:
           requires:
             - build

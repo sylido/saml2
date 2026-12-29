@@ -1,6 +1,6 @@
 {
   "name": "sylido-saml2-js",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "SAML 2.0 node helpers",
   "author": {
     "name"  : "Danail Gabenski",
@@ -9,7 +9,7 @@
   },
   "main": "index.js",
   "engines": {
-    "node": ">=0.10.x"
+    "node": ">=20.11.1"
   },
   "scripts": {
     "test": "make -Br test",
@@ -33,13 +33,12 @@
     "coffee-script": "^1.12.6"
   },
   "dependencies": {
-    "@xmldom/xmldom": "^0.8.6",
+    "@xmldom/xmldom": "^0.8.15",
     "async": "^3.2.0",
-    "coffee": "^5.4.0",
     "debug": "^4.3.0",
     "lodash": "^4.17.21",
-    "xml-crypto": "^3.0.1",
-    "xml-encryption": "^3.0.2",
-    "xmlbuilder2": "^3.0.2"
+    "xml-crypto": "^3.2.1",
+    "xml-encryption": "^3.1.0",
+    "xmlbuilder2": "^4.1.0"
   }
 }

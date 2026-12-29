@@ -9,7 +9,6 @@ xmlcrypto       = require "xml-crypto"
 xmldom          = require "@xmldom/xmldom"
 xmlenc          = require "xml-encryption"
 zlib            = require "zlib"
-SignedXml       = require("xml-crypto").SignedXml
 
 XMLNS =
   SAML     : "urn:oasis:names:tc:SAML:2.0:assertion"
@@ -54,7 +53,7 @@ create_authn_request = (issuer, assert_endpoint, destination, force_authn, conte
 
 # Adds an embedded signature to a previously generated AuthnRequest
 sign_authn_request = (xml, private_key, options) ->
-  signer = new SignedXml null, options
+  signer = new xmlcrypto.SignedXml null, options
 
   signer.addReference "//*[local-name(.)='AuthnRequest']", ['http://www.w3.org/2000/09/xmldsig#enveloped-signature','http://www.w3.org/2001/10/xml-exc-c14n#']
   signer.signingKey = private_key
@@ -133,15 +132,9 @@ format_pem = (key, type) ->
 # the result as an object containing the query parameters.
 sign_request = (saml_request, private_key, relay_state, response=false) ->
   action = if response then "SAMLResponse" else "SAMLRequest"
-  data   = "#{action}=" + encodeURIComponent(saml_request)
-
-  if relay_state
-    data += "&RelayState=" + encodeURIComponent(relay_state)
-
-  data += "&SigAlg=" + encodeURIComponent("http://www.w3.org/2001/04/xmldsig-more#rsa-sha256")
 
   saml_request_data = "#{action}=" + encodeURIComponent(saml_request)
-  relay_state_data  = if relay_state? then "&RelayState=" + encodeURIComponent(relay_state) else ""
+  relay_state_data  = if relay_state then "&RelayState=" + encodeURIComponent(relay_state) else ""
   sigalg_data       = "&SigAlg=" + encodeURIComponent("http://www.w3.org/2001/04/xmldsig-more#rsa-sha256")
   sign              = crypto.createSign "RSA-SHA256"
 
@@ -172,7 +165,7 @@ certificate_to_keyinfo = (use, certificate) ->
         "ds:X509Certificate" : extract_certificate_data certificate
   }
 
-# Returns the raw certificate data with all extraneous characters removed.
+# Returns the raw certificate data with the PEM header and line breaks removed.
 extract_certificate_data = (certificate) ->
   cert_data = /-----BEGIN CERTIFICATE-----([^-]*)-----END CERTIFICATE-----/g.exec certificate
   cert_data = if cert_data? then cert_data[1] else certificate
@@ -180,7 +173,7 @@ extract_certificate_data = (certificate) ->
 
   return cert_data.replace(/[\r\n]/g, "")
 
-# Takes in an xml @dom containing a SAML Status and returns true if at least one status is Success.
+# Takes in an xml @dom containing a SAML Status and returns true if its first StatusCode is Success.
 check_status_success = (dom) ->
   status = dom.getElementsByTagNameNS(XMLNS.SAMLP, "Status")
 
@@ -220,8 +213,7 @@ to_error = (err) ->
 # @cb will be called with an error if the decryption fails, or the EncryptedAssertion cannot be
 # found. If successful, it will be called with the decrypted data as a string.
 decrypt_assertion = (dom, private_keys, cb) ->
-  # This is needed because xmlenc sometimes throws an exception, and sometimes calls the passed-in
-  # callback.
+  # Defers cb so a throw inside it never lands in xmlenc's own catch and calls back twice.
   cb = _.wrap cb, (fn, err, args...) -> setTimeout (-> fn to_error(err), args...), 0
 
   try
@@ -251,8 +243,9 @@ decrypt_assertion = (dom, private_keys, cb) ->
     cb new Error("Decrypt failed: #{util.inspect err}")
 
 # This checks the signature of a saml document and returns either array containing the signed data if valid, or null
-# if the signature is invalid. Comparing the result against null is NOT sufficient for signature checks as it doesn't
-# verify the signature is signing the important content, nor is it preventing the parsing of unsigned content.
+# if the signature is invalid; it throws on a malformed Signature. Comparing the result against null is NOT sufficient
+# for signature checks as it doesn't verify the signature is signing the important content, nor is it preventing the
+# parsing of unsigned content.
 check_saml_signature = (xml, certificate) ->
   doc = (new xmldom.DOMParser()).parseFromString(xml)
 
@@ -276,7 +269,8 @@ check_saml_signature = (xml, certificate) ->
 # elements for security reasons.
 get_signed_data = (doc, sig) ->
   _.map sig.references, (ref) ->
-    uri = ref.uri
+    # xml-crypto 3.2.1+ loads URI="" as undefined
+    uri = ref.uri or ""
     if uri[0] is '#'
       uri = uri.substring(1)
 
@@ -284,7 +278,7 @@ get_signed_data = (doc, sig) ->
     if uri is ""
       elem = xmlcrypto.xpath(doc, "//*")
     else
-      for idAttribute in ["Id", "ID"]
+      for idAttribute in ["Id", "ID", "id"]
         elem = xmlcrypto.xpath(doc, "//*[@*[local-name(.)='" + idAttribute + "']='" + uri + "']")
         if elem.length > 0
           break
@@ -335,8 +329,8 @@ get_attribute_value = (node, attributeName) ->
 
 # Takes in an xml @dom of an object containing a SAML Assertion and returns the SessionIndex. It will throw an error
 # if there is no SessionIndex, no Assertion, or the Assertion does not appear to be valid. Optionally you can pass a
-# second argument `false` making SessionIndex optional. Doing so returns `null` instead of throwing an Error if the
-# SessionIndex attribute does not exist.
+# second argument `false` making SessionIndex optional. Doing so leaves `index` undefined instead of throwing an Error
+# if the SessionIndex attribute does not exist.
 get_session_info = (dom, index_required=true) ->
   assertion = dom.getElementsByTagNameNS(XMLNS.SAML, "Assertion")
   throw new Error("Expected 1 Assertion; found #{assertion.length}") unless assertion.length is 1
@@ -401,7 +395,7 @@ pretty_assertion_attributes = (assertion_attributes) ->
 
   _.chain(assertion_attributes)
    .entries()
-   .filter(([k, v]) -> (claim_map[k]? and v.length > 0))
+   .filter(([k, v]) -> (_.has(claim_map, k) and v.length > 0))
    .map(([k, v]) -> [claim_map[k], v[0]])
    .fromPairs()
    .value()
@@ -445,14 +439,6 @@ parse_authn_response = (saml_response, sp_private_keys, idp_certificates, allow_
   # strip of possible enveloping xml tags:
   saml_response = saml_response.getElementsByTagNameNS(XMLNS.SAMLP, "Response")[0] or saml_response
 
-  # check if we have a special case where the complete response is signed (an envelopped signature):
-  if !ignore_signature
-    for cert in idp_certificates or []
-      signed_data_from_complete_saml_response = check_saml_signature(saml_response.toString(), cert)
-      if signed_data_from_complete_saml_response?.length is 1 and signed_data_from_complete_saml_response[0] is saml_response.toString()
-        # parse reponse without checking for signatures anymore:
-        return parse_authn_response(saml_response, sp_private_keys, idp_certificates, allow_unencrypted, true, require_session_index, cb)
-
   async.waterfall [
     (cb_wf) ->
       # Decrypt the assertion
@@ -467,14 +453,18 @@ parse_authn_response = (saml_response, sp_private_keys, idp_certificates, allow_
       # Validate the signature
       debug result
       if ignore_signature
-        return cb_wf null, (new xmldom.DOMParser()).parseFromString(result)
+        try
+          unsigned_dom = (new xmldom.DOMParser()).parseFromString(result)
+        catch err
+          return cb_wf err
+        return cb_wf null, unsigned_dom
 
       saml_response_str = saml_response.toString()
       for cert, i in idp_certificates or []
         try
           signed_data = check_saml_signature(result, cert) or check_saml_signature saml_response_str, cert
         catch ex
-          return cb_wf new Error("SAML Assertion signature check failed! (Certificate \##{i+1} may be invalid. #{ex.message}")
+          return cb_wf new Error("SAML Assertion signature check failed! (Certificate \##{i+1} may be invalid. #{ex.message})")
         unless signed_data
           continue # Cert was not valid, try the next one
 
@@ -488,8 +478,12 @@ parse_authn_response = (saml_response, sp_private_keys, idp_certificates, allow_
           encryptedAssertion = signed_dom.getElementsByTagNameNS(XMLNS.SAML, "EncryptedAssertion")
           if encryptedAssertion.length is 1
             return decrypt_assertion saml_response, sp_private_keys, (err, result) ->
-              return cb_wf null, (new xmldom.DOMParser()).parseFromString(result) unless err?
-              return cb_wf err
+              return cb_wf err if err?
+              try
+                decrypted_dom = (new xmldom.DOMParser()).parseFromString(result)
+              catch parse_err
+                return cb_wf parse_err
+              cb_wf null, decrypted_dom
         return cb_wf new Error("Signed data did not contain a SAML Assertion!")
       return cb_wf new Error("SAML Assertion signature check failed! (checked #{idp_certificates.length} certificate(s))")
     (decrypted_assertion, cb_wf) ->
@@ -528,6 +522,9 @@ parse_authn_response = (saml_response, sp_private_keys, idp_certificates, allow_
 
           for attribute in attributes
             condition = attribute.name
+
+            if condition in ["notbefore", "notonorafter"] and isNaN(Date.parse(attribute.value))
+              return cb_wf new SAMLError("SAML Response has an invalid Conditions date", { condition, value : attribute.value })
 
             if condition is "notbefore" and Date.parse(attribute.value) > Date.now() + (notbefore_skew * 1000)
               return cb_wf new SAMLError("SAML Response is not yet valid", { NotBefore : attribute.value })
@@ -695,7 +692,10 @@ module.exports.ServiceProvider =
 
       async.waterfall [
         (cb_wf) ->
-          raw = Buffer.from(options.request_body.SAMLResponse or options.request_body.SAMLRequest, "base64")
+          encoded = options.request_body.SAMLResponse or options.request_body.SAMLRequest
+          unless _.isString(encoded)
+            return setImmediate cb_wf, new Error("SAMLResponse or SAMLRequest must be a string.")
+          raw = Buffer.from(encoded, "base64")
 
           # Inflate response for redirect requests before parsing it.
           if (options.get_request)
@@ -705,11 +705,10 @@ module.exports.ServiceProvider =
 
         (response_buffer, cb_wf) =>
           debug saml_response
-          saml_response_abnormalized = add_namespaces_to_child_assertions(response_buffer.toString())
-          saml_response              = (new xmldom.DOMParser()).parseFromString(saml_response_abnormalized)
-
           try
-            response = { response_header: parse_response_header(saml_response) }
+            saml_response_abnormalized = add_namespaces_to_child_assertions(response_buffer.toString())
+            saml_response              = (new xmldom.DOMParser()).parseFromString(saml_response_abnormalized)
+            response                   = { response_header: parse_response_header(saml_response) }
           catch err
             return cb err
           switch
@@ -778,9 +777,8 @@ module.exports.ServiceProvider =
           query            = SAMLRequest : deflated.toString "base64"
           query.RelayState = options.relay_state if options.relay_state?
 
-        uri.query  = _.extend(query, uri.query)
+        uri.query  = _.extend(uri.query, query)
         uri.search = null
-        uri.query  = query
         cb null, url.format(uri), id
 
     # Returns:
@@ -797,14 +795,15 @@ module.exports.ServiceProvider =
       zlib.deflateRaw xml, (err, deflated) =>
         return cb err if err?
         try
-          uri = url.parse identity_provider.sso_logout_url
+          uri = url.parse identity_provider.sso_logout_url, true
         catch ex
           return cb ex
+        delete uri.search # search overrides query in url.format
         if options.sign_get_request
-          uri.query = sign_request deflated.toString("base64"), @private_key, options.relay_state, true
+          _.extend uri.query, sign_request(deflated.toString("base64"), @private_key, options.relay_state, true)
         else
-          uri.query            = SAMLResponse: deflated.toString "base64"
-          uri.query.RelayState = options.relay_state if options.relay_state?
+          uri.query.SAMLResponse = deflated.toString "base64"
+          uri.query.RelayState   = options.relay_state if options.relay_state?
         cb null, url.format(uri)
 
     # Returns:
